@@ -2,11 +2,12 @@
 
 把 **Nexio 课程表** 的 JSON 课表文件导入 [AstroBox](https://abox.run)，一键推送到
 小米手环 / 手表端的「Nexio课程表」快应用（[MI Band Pro 工程](../MI%20Band%20Pro)，
-包名 `com.haooz.chedule`）。手环端打开课程表应用时，插件也会自动响应它的拉取请求。
+包名 `com.haooz.chedule`）。手环端打开课程表应用时，插件也会自动响应它的拉取请求；
+反过来也能**从手环里把已同步的课表提取出来**，存成 JSON 文件或再推送到别的设备。
 
 Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 ICS（极简解析：周循环 RRULE / BYDAY / UNTIL / COUNT）。基于 AstroBox 插件模板
 [AstroBox-NG-Plugin-Template-Rust](https://github.com/AstralSightStudios/AstroBox-NG-Plugin-Template-Rust)，
-编译为 `wasm32-wasip2` 组件（WIT 绑定来自 crates.io 的 [`astrobox-ng-wit`](https://crates.io/crates/astrobox-ng-wit) 0.3.1，
+编译为 `wasm32-wasip2` 组件（WIT 绑定来自 crates.io 的 [`astrobox-ng-wit`](https://crates.io/crates/astrobox-ng-wit) 0.4，
 ，V4 `psys-world-v4` / `api_level 4`）。
 
 ## 工作原理
@@ -24,20 +25,41 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
 
 手环端打开应用 ── action=request ──> register_interconnect_recv 注册的
                                       on_event(InterconnectMessage) → 自动回推整表
+
+用户 ──「从手环获取课表」──> send_qaic_message(addr, pkg, {action:"export"})
+                              │ 手环 sync.js 把本地缓存（storage）的整表回传
+                              ▼
+       {action:"export", ok:true, payload:<v4 整表>} → schedule::import_snapshot
+                              │ 保留原 sentAt（周次校准基准不被打乱）
+                              ▼
+        摘要展示 + 「保存 JSON 文件」（dialog::save-file-*）或再推送到其它设备
 ```
 
 通信协议与手环端 `src/common/sync.js` 的约定一致（v4 整表，唯一支持的形态），
 字段结构与手机端 NexioSchedule APK 的 `WatchPayload.buildFullJson` 相同。
+提取方向要求手环端 rpk **2.0.6 及以上**（新增 `action=export` 处理）；
+回传时手环上的「正在回传课表」浮层需要 **2.0.7 及以上**。
 
 ## 使用
 
-1. 手环上已安装「Nexio课程表」rpk，AstroBox 已连接手环
-2. 把本插件 `dist/Nexio课程表推送.abp` 通过 AstroBox 安装
+1. 手环上已安装「Nexio课程表」rpk（提取 ≥ 2.0.6，回传浮层 ≥ 2.0.7），AstroBox 已连接手环
+2. 把本插件 `dist/Nexio课程表推送器.abp` 通过 AstroBox 安装
 3. 打开插件页面 → 在「课表文件」卡选择格式（课表 JSON / 课表 ICS）→ 点「选择文件」选文件（可用本仓库 `sample-schedule.json` 试）
 4. 检查摘要（课程数 / 学期开始 / 周数 / 假期），点「推送到手环」
 5. 手环上打开课程表应用查看；之后每次打开应用它都会自动向插件拉最新数据
 
-> 导入的课表保存在插件内存中，AstroBox 重启后需重新导入。
+### 从手环获取课表（反向提取）
+
+1. **先在手表上打开「Nexio课程表」**——快应用的 interconnect 通道只在应用运行时通
+2. 在插件页「目标设备」里选中那台手环 → 点「从手环获取课表」
+3. 手环回传本地缓存后，页面显示摘要（课程 / 假期 / 逐日覆盖），并出现「保存 JSON 文件」
+4. 点「保存 JSON 文件」选择保存位置；提取到的课表同时成为当前待推送数据，
+   可以直接「推送到手环」换到另一台设备
+
+> 导出的 `sentAt` 保留手环里的原值：它是手环推算教学周的校准基准，改写成当前时间会让
+> 周次整体错位（单双周跟着翻转）。12 秒没有回包会提示「请先在手表上打开课程表应用」。
+>
+> 导入的课表保存在插件内存中，AstroBox 重启后需重新导入（或从手环再提取一次）。
 
 ## 课表 JSON 格式（v4 整表）
 
@@ -47,7 +69,7 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
 | --- | --- |
 | `protocol` | 固定 `nexio.schedule`（缺失时插件会补上，写了别的值会被拒绝） |
 | `version` | 固定 `4`（插件统一写 4） |
-| `action` | `replace` 整表覆盖（默认）或 `clear` 清空 |
+| `action` | `replace` 整表覆盖（默认）或 `clear` 清空；`export` 仅用于提取请求，不是课表数据 |
 | `schedule_name` | 课表名称（兼容 `scheduleName`） |
 | `settings.class_start_time` | 开学日 `YYYY/MM/DD`，手环据此推算教学周，**必填** |
 | `settings.total_weeks` / `current_week` | 总周数 / 推送时的教学周 |
@@ -61,6 +83,57 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
 `startWeek`/`endWeek`、`weekType`（0 全周 / 1 单周 / 2 双周）、`selectedWeeks`（非空时优先）、
 `isCustomTime` + `customStartTime`/`customEndTime`、`location`、`teacher`。
 
+## 提取协议（action=export）
+
+与推送方向相反：插件向手环要数据，手环把本地缓存回传。
+
+```jsonc
+// 插件 → 手环
+{ "protocol": "nexio.schedule", "version": 4, "action": "export",
+  "reason": "astrobox-plugin", "sentAt": 1760000000000 }
+
+// 手环 → 插件（有课表）
+{ "protocol": "nexio.schedule", "version": 4, "action": "export", "ok": true,
+  "sentAt": 1760000000000,            // 回包时刻（本机时钟，仅诊断用）
+  "savedAt": 1760000000000,           // 手环最后一次写入缓存的时刻
+  "payload": { /* 与上面同一套 v4 整表，holidays 用 date/endDate */ } }
+
+// 手环 → 插件（没有课表 / 已 clear）
+{ "protocol": "nexio.schedule", "version": 4, "action": "export",
+  "ok": false, "error": "no_schedule", "sentAt": 1760000000000 }
+```
+
+插件收到 `ok:true` 后走 `schedule::import_snapshot`（与导入文件同一套校验，但**保留
+`payload.sentAt`**），因此提取出来的 JSON 再推回手环时周次仍然对得上。
+`ok:false` 会立刻提示「手环里没有已缓存的课表」，不必等 12 秒超时。
+
+### 消息信封与 hex 载荷（1.1.1 / 1.1.2 修掉的两个坑）
+
+手环端发消息是 `connect.send({ data: body })`，QAIC 桥接层会把 send 的参数整体
+序列化，于是插件端 `interconnect-message` 拿到的字符串是 **`{"data":{…}}`**
+（有时是 `{"data":"{…}"}`）而不是裸的协议包。1.1.0 只在顶层找 `protocol`，
+结果手环的每一条消息都被判成「非课表协议」丢掉：手环按 4s/8s/16s 退避重试到放弃，
+插件这边一直等回包 → 界面卡住。
+
+**更关键的实机形态**（AstroBox 日志 08:23:35）：
+```jsonc
+{ "addr": "20:25:CC:78:53:93",
+  "payloadHex": "7b2270726f746f636f6c223a226e6578696f2e7363686564756c6522…" }
+```
+宿主把 interconnect 的二进制载荷 **hex 编码**后放在 `payloadHex` 里，28 KB 的导出回包
+就是 56 KB 的 hex 字符串。1.1.1 只剥 JSON 信封，仍认不出它，所以「点了没反应」。
+
+`push::unwrap_message` 现在三条路一起走：
+1. `data` / `payload` / `message` / `msg` / `body` / `content` / `text` 逐层剥（≤ 4 层）
+2. `payloadHex` / `payload_hex` 十六进制解码 → UTF-8 → JSON（大小写、空白都容忍）
+3. 仍认不出时把截断后的原文写进日志，下次直接看现场
+
+导出回包里的 `payload` 同样支持「对象」和「二次编码的字符串」两种形态。
+
+> 手环端 rpk **2.0.7 及以上**的回传体验完整：手环会在回传期间盖一层
+> 「正在回传课表」浮层（蓝圈白箭头 + 进度条）；**2.0.8** 修掉浮层卡在 88% 的问题
+> （`connect.send` 的 success 回调在实机上不一定回来，加了 600ms 兜底收尾）。
+
 ## 构建
 
 ```bash
@@ -69,7 +142,7 @@ python scripts/build_dist.py --release --package
 ```
 
 产物在 `dist/`：`nexio_band_sync.wasm`、`manifest.json`、`icon.png`，以及可直接
-安装的 `Nexio课程表推送.abp`。
+安装的 `Nexio课程表推送器.abp`。
 
 测试（课表解析，宿主 target）：
 
@@ -82,21 +155,21 @@ cargo test --target x86_64-pc-windows-gnu
 `manifest.json` 声明：
 
 - `device` — 获取已连接设备列表
-- `interconnect` — 向手环快应用发送消息
-- `register_interconnect_recv` — 接收手环发来的 `request` 消息
+- `interconnect` — 向手环快应用发送消息（推送整表、发起 `action=export` 提取）
+- `register_interconnect_recv` — 接收手环发来的 `request` / `export` 回包
 
 ## 目录结构
 
 ```
-Cargo.toml            # 依赖 astrobox-ng-wit 0.3（tracing-appender 锁 0.2.3，0.2.5 在 wasip2 上编译不过）
+Cargo.toml            # 依赖 astrobox-ng-wit 0.4（tracing-appender 锁 0.2.3，0.2.5 在 wasip2 上编译不过）
 manifest.json         # 插件清单（api_level 4，entry = nexio_band_sync.wasm）
 .cargo/config.toml    # 默认 target = wasm32-wasip2
 scripts/build_dist.py # 模板自带的构建打包脚本
 src/lib.rs            # 入口：lifecycle + event_v3（on_event / on_ui_event_v3 / on_ui_render）
 src/ui.rs             # 插件页面 UI（ui_v3 Builder API）与按钮流程
-src/push.rs           # 设备发现、接收注册、推送、响应手环 request
-src/schedule.rs       # v4 整表 JSON 的校验 + 归一化（含单元测试）
-src/state.rs          # 全局状态（已导入课表、UI 文案）
+src/push.rs           # 设备发现、接收注册、推送、响应 request、发起导出与接收 export 回包
+src/schedule.rs       # v4 整表 JSON 的校验 + 归一化（含 snapshot 保留 sentAt、单元测试）
+src/state.rs          # 全局状态（已导入课表、导出快照、UI 文案）
 sample-schedule.json  # 示例课表，可直接导入测试
 template/             # 上游模板克隆（仅参考，构建不需要）
 ```

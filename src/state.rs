@@ -56,6 +56,18 @@ pub struct AppState {
     pub file_name: Option<String>,
     pub import_status: String,
     pub push_status: String,
+    /// 「从手环获取课表」的状态文案
+    pub export_status: String,
+    /// 从手环提取到的课表 JSON（用于「保存 JSON 文件」；导入新文件时清空）
+    pub export_json: Option<String>,
+    /// 是否正在等手环回传
+    pub exporting: bool,
+    /// 本次导出请求的令牌：回包与超时用它判断是否仍是同一轮请求
+    pub export_token: u64,
+    /// 导出超时定时器 id（收到回包后取消）
+    pub export_timer: Option<u64>,
+    /// 导出请求发给了哪台设备（文案展示用）
+    pub export_target: Option<String>,
     /// 当前选择的文件格式
     pub file_type: FileType,
     /// 已连接设备缓存 (addr, name)
@@ -79,6 +91,12 @@ pub fn state() -> &'static Mutex<AppState> {
             file_name: None,
             import_status: "尚未导入课表".into(),
             push_status: String::new(),
+            export_status: String::new(),
+            export_json: None,
+            exporting: false,
+            export_token: 0,
+            export_timer: None,
+            export_target: None,
             file_type: FileType::Json,
             devices: Vec::new(),
             selected_addr: None,

@@ -22,6 +22,8 @@ impl event::Guest for Plugin {
                 if event_payload == "device_refresh" {
                     ui::refresh_devices().await;
                     push::register_recv_on_connected_devices().await;
+                } else if let Some(token) = event_payload.strip_prefix(push::EXPORT_TIMEOUT_PREFIX) {
+                    push::on_export_timeout(token.parse().unwrap_or(0)).await;
                 }
             }
             _ => {}

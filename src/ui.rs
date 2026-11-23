@@ -8,6 +8,8 @@ use astrobox_ng_wit::astrobox::psys_host_v4::{self, ui};
 
 pub const EVENT_IMPORT: &str = "nexio_import_json";
 pub const EVENT_PUSH: &str = "nexio_push_band";
+pub const EVENT_EXPORT: &str = "nexio_export_from_band";
+pub const EVENT_SAVE_EXPORT: &str = "nexio_save_export_json";
 pub const EVENT_REFRESH_DEVICES: &str = "nexio_refresh_devices";
 pub const EVENT_FMT_JSON: &str = "nexio_fmt_json";
 pub const EVENT_FMT_ICS: &str = "nexio_fmt_ics";
@@ -17,6 +19,8 @@ const BG: &str = "#191919";
 const CARD: &str = "#262626";
 const CARD_HI: &str = "#333333";
 const BLUE: &str = "#0090FF";
+/// 「从手环获取」按钮：读设备方向，用深蓝与「推送」的主蓝区分开
+const DEEP_BLUE: &str = "#1B4B75";
 const RED: &str = "#C14848";
 const WHITE: &str = "#FFFFFF";
 const MUTED: &str = "#9A9A9A";
@@ -35,6 +39,8 @@ pub async fn handle_ui_event(event_id: &str, event: ui::Event, _payload: &str) {
     match event_id {
         EVENT_IMPORT => import_flow().await,
         EVENT_PUSH => push_flow().await,
+        EVENT_EXPORT => export_flow().await,
+        EVENT_SAVE_EXPORT => save_export_flow().await,
         EVENT_REFRESH_DEVICES => {
             set_push_status("");
             refresh_devices().await;
@@ -58,6 +64,117 @@ async fn pick_device(i: usize) {
         if let Some((addr, _)) = st.devices.get(i).cloned() {
             st.selected_addr = Some(addr);
         }
+    }
+    rerender();
+}
+
+/// 从手环提取课表：向选中设备发 action=export，回包在 push::handle_export_response 里接
+async fn export_flow() {
+    let selected = {
+        let st = state::state().lock().unwrap_or_else(|p| p.into_inner());
+        st.selected_addr.clone().and_then(|addr| {
+            st.devices
+                .iter()
+                .find(|(a, _)| a == &addr)
+                .map(|(_, name)| (addr, name.clone()))
+        })
+    };
+    let Some((addr, name)) = selected else {
+        set_export_status("未选择设备：请先连接手环，并在「目标设备」中选择");
+        rerender();
+        return;
+    };
+
+    // 已经有一轮在等回包：不重复发（手环端没有去重，重复发会让回包来源变乱）
+    {
+        let st = state::state().lock().unwrap_or_else(|p| p.into_inner());
+        if st.exporting {
+            drop(st);
+            rerender();
+            return;
+        }
+    }
+
+    let token = schedule::now_ms();
+    {
+        let mut st = state::state().lock().unwrap_or_else(|p| p.into_inner());
+        st.exporting = true;
+        st.export_token = token;
+        st.export_target = Some(name.clone());
+        st.export_status = format!("正在向「{name}」请求课表…（请保持手表上的课程表应用打开）");
+    }
+    rerender();
+
+    match push::request_export(&addr, &name).await {
+        Ok(()) => {
+            // 超时兜底：手环没开着应用时消息会石沉大海，不能让界面一直转
+            let payload = format!("{}{token}", push::EXPORT_TIMEOUT_PREFIX);
+            let timer = psys_host_v4::timer::set_timeout(push::EXPORT_TIMEOUT_MS, &payload);
+            let mut st = state::state().lock().unwrap_or_else(|p| p.into_inner());
+            // 回包可能比定时器登记还快（极快的情况下 exporting 已结束），此时直接取消
+            if st.exporting && st.export_token == token {
+                st.export_timer = Some(timer);
+            } else {
+                psys_host_v4::timer::clear_timer(timer);
+            }
+        }
+        Err(e) => {
+            let mut st = state::state().lock().unwrap_or_else(|p| p.into_inner());
+            st.exporting = false;
+            st.export_status = e;
+        }
+    }
+    // 手环端要先把消息收进来才会回，注册接收后再刷一次
+    push::register_recv_on_connected_devices().await;
+    rerender();
+}
+
+/// 把从手环提取到的 JSON 保存成本地文件（分块写入：start → write → finish）
+async fn save_export_flow() {
+    let json = state::state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .export_json
+        .clone();
+    let Some(json) = json else {
+        set_export_status("还没有从手环获取到课表");
+        rerender();
+        return;
+    };
+
+    set_export_status("正在保存 JSON 文件…");
+    rerender();
+
+    let filter = psys_host_v4::dialog::FilterConfig {
+        multiple: false,
+        extensions: vec!["json".to_string()],
+        default_directory: String::new(),
+        default_file_name: "手环课表.json".to_string(),
+    };
+    let session = match psys_host_v4::dialog::save_file_start(filter).await {
+        Ok(s) => s,
+        Err(_) => {
+            set_export_status("已取消保存");
+            rerender();
+            return;
+        }
+    };
+    let name = session.name.clone();
+    let written = psys_host_v4::dialog::save_file_write_chunk(session.session_id, json.into_bytes())
+        .await
+        .map_err(|_| ());
+    let finished = match written {
+        Ok(()) => psys_host_v4::dialog::save_file_finish(session.session_id)
+            .await
+            .map_err(|_| ()),
+        Err(()) => {
+            psys_host_v4::dialog::save_file_abort(session.session_id).await;
+            Err(())
+        }
+    };
+    match finished {
+        Ok(()) => set_export_status(format!("已保存到 {name} ✓")),
+        Err(_) => set_export_status("保存失败：写入文件时出错"),
     }
     rerender();
 }
@@ -130,6 +247,9 @@ async fn import_flow() {
             st.summary = Some(imported.summary);
             st.file_name = Some(pick.name);
             st.import_status = "导入成功 ✓".into();
+            // 导入的新文件取代手环快照：旧的「保存 JSON」按钮不该再指向过期数据
+            st.export_json = None;
+            st.export_status.clear();
         }
         Err(e) => {
             let mut st = state::state().lock().unwrap_or_else(|p| p.into_inner());
@@ -205,6 +325,10 @@ fn set_import_status(s: impl Into<String>) {
 
 fn set_push_status(s: impl Into<String>) {
     state::state().lock().unwrap_or_else(|p| p.into_inner()).push_status = s.into();
+}
+
+fn set_export_status(s: impl Into<String>) {
+    state::state().lock().unwrap_or_else(|p| p.into_inner()).export_status = s.into();
 }
 
 fn text(content: &str, size: u32, color: &str) -> ui::Element {
@@ -369,25 +493,41 @@ pub fn build_main_ui() -> ui::Element {
     }
     root = root.child(file_card.margin_bottom(12));
 
-    // ── 操作按钮：选择文件（灰）+ 推送到手环（蓝）──
+    // ── 操作按钮：导入文件 / 从手环获取 / 推送到手环（+ 提取后可保存快照）──
+    let export_label = if st.exporting {
+        "正在等手环回传…"
+    } else {
+        "从手环获取课表"
+    };
     root = root
         .child(action_button("选择文件", EVENT_IMPORT, CARD).margin_bottom(12))
+        .child(action_button(export_label, EVENT_EXPORT, DEEP_BLUE).margin_bottom(12))
         .child(action_button("推送到手环", EVENT_PUSH, BLUE));
+    if st.export_json.is_some() {
+        root = root.child(action_button("保存 JSON 文件", EVENT_SAVE_EXPORT, CARD).margin_top(12));
+    }
 
-    // ── 状态卡（有结果才显示）──
-    if !st.push_status.is_empty() {
-        root = root.child(
-            card()
-                .margin_top(12)
-                .child(text("状态", 16, WHITE))
-                .child(text(&st.push_status, 12, MUTED)),
-        );
+    // ── 状态卡（有结果才显示）：提取与推送各占一行 ──
+    if !st.export_status.is_empty() || !st.push_status.is_empty() {
+        let mut status_card = card().margin_top(12).child(text("状态", 16, WHITE));
+        if !st.export_status.is_empty() {
+            status_card = status_card.child(text(&st.export_status, 12, MUTED));
+        }
+        if !st.push_status.is_empty() {
+            status_card = status_card.child(text(&st.push_status, 12, MUTED));
+        }
+        root = root.child(status_card);
     }
 
     root = root
         .child(text("", 8, WHITE).margin_top(12))
         .child(text("支持 Nexio 课程表 v4 整表 JSON，或 WakeUp 等应用导出的课表 ICS。", 12, MUTED))
-        .child(text("推送后请打开手环上的课程表应用查看；应用打开时也会自动向本插件拉取。", 12, MUTED));
+        .child(text("推送后请打开手环上的课程表应用查看；应用打开时也会自动向本插件拉取。", 12, MUTED))
+        .child(text(
+            "「从手环获取课表」读取手环本地缓存，需要手表上先打开课程表应用。",
+            12,
+            MUTED,
+        ));
 
     root
 }

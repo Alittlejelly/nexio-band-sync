@@ -1,8 +1,8 @@
 [package]
 name = "nexio-band-sync"
-version = "1.0.0"
+version = "1.0.2"
 edition = "2021"
-description = "Nexio 课程表 AstroBox 插件：导入课表 JSON 并推送到手环端快应用"
+description = "Nexio 课程表 AstroBox 插件：导入课表 JSON 并推送到手环端快应用，也可从手环提取课表"
 
 [lib]
 crate-type = ["cdylib"]
