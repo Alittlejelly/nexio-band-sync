@@ -2,8 +2,10 @@
 
 把 **Nexio 课程表** 的 JSON 课表文件导入 [AstroBox](https://abox.run)，一键推送到
 小米手环 / 手表端的「Nexio课程表」快应用（[MI Band Pro 工程](../MI%20Band%20Pro)，
-包名 `com.haooz.chedule`）。手环端打开课程表应用时，插件也会自动响应它的拉取请求；
-反过来也能**从手环里把已同步的课表提取出来**，存成 JSON 文件或再推送到别的设备。
+包名 `com.haooz.chedule`）。没有现成的课表文件也没关系：插件里有「新建课表」页面，
+所有内容都用输入框填，直接在插件内建出一份 v4 整表 JSON。手环端打开课程表应用时，
+插件也会自动响应它的拉取请求；反过来也能**从手环里把已同步的课表提取出来**，
+存成 JSON 文件或再推送到别的设备。
 
 Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 ICS（极简解析：周循环 RRULE / BYDAY / UNTIL / COUNT）。基于 AstroBox 插件模板
 [AstroBox-NG-Plugin-Template-Rust](https://github.com/AstralSightStudios/AstroBox-NG-Plugin-Template-Rust)，
@@ -17,6 +19,9 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
                               │ schedule.rs 校验 + 归一化（补 protocol/version/action/sentAt）
                               ▼
                         内存中保存整表 JSON
+                              ▲
+用户 ──「新建课表」──────> 输入框逐项设置（ui_editor.rs）
+                              │ creator.rs 生成 v4 整表 JSON → schedule::import_str 归一化
                               │
 用户 ──「推送到手环」──────> device::get_connected_device_list
                               │ interconnect::send_qaic_message(addr, "com.haooz.chedule", json)
@@ -37,16 +42,34 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
 
 通信协议与手环端 `src/common/sync.js` 的约定一致（v4 整表，唯一支持的形态），
 字段结构与手机端 NexioSchedule APK 的 `WatchPayload.buildFullJson` 相同。
-提取方向要求手环端 rpk **2.0.6 及以上**（新增 `action=export` 处理）；
-回传时手环上的「正在回传课表」浮层需要 **2.0.7 及以上**。
+提取方向要求手环端 rpk **2.0.6（versionCode 206）及以上**：这一版同时包含
+`action=export` 回传、「正在回传课表」浮层与进度兜底。
 
 ## 使用
 
-1. 手环上已安装「Nexio课程表」rpk（提取 ≥ 2.0.6，回传浮层 ≥ 2.0.7），AstroBox 已连接手环
+1. 手环上已安装「Nexio课程表」rpk（**≥ 2.0.6 / 206**），AstroBox 已连接手环
 2. 把本插件 `dist/Nexio课程表推送器.abp` 通过 AstroBox 安装
 3. 打开插件页面 → 在「课表文件」卡选择格式（课表 JSON / 课表 ICS）→ 点「选择文件」选文件（可用本仓库 `sample-schedule.json` 试）
 4. 检查摘要（课程数 / 学期开始 / 周数 / 假期），点「推送到手环」
 5. 手环上打开课程表应用查看；之后每次打开应用它都会自动向插件拉最新数据
+
+### 在插件里新建课表（不用准备文件）
+
+1. 首页「手动创建课表」卡 → 点「新建课表」（草稿会保留，可「继续编辑课表」）
+2. 基本信息**全部是输入框**：课表名称、开学日的年 / 月 / 日、总周数、当前周、
+   上午 / 下午 / 晚上节数（每个框下面都写了取值范围）
+3. 「+ 添加课程」→ 每门课用输入框填名称、地点、教师、星期（`1`–`7` 或 `周一`…`周日`）、
+   开始节、结束节、起始周、结束周、周类型（`每周`/`单周`/`双周` 或 `0`/`1`/`2`）；
+   「自定义开始 / 结束时间」两框都填 `HH:MM` 才按自定义时间算，留空就是按节次
+4. 回到课表页点「生成课表并载入」——生成的是标准 v4 整表，走与导入文件完全相同的
+   校验与归一化，随后就能「推送到手环」或「保存课表 JSON 文件」
+
+> 数字框边打字边容错：暂时不是数字就先不改状态（不会打断输入），超范围会自动夹住
+> （如总周数超 30 变 30、2 月只到 28/29 号）；真正的错误（课程名为空、节次超过每天节数、
+> 自定义时间写错）在点「生成课表并载入」时逐条提示，指明是第几门课。
+>
+> 每天节次固定 40 分钟 + 10 分钟课间，上午 08:00、下午 14:00、晚上 19:30 起
+> （课程可改用自定义时间）。
 
 ### 从手环获取课表（反向提取）
 
@@ -82,6 +105,9 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
 课程字段：`dayOfWeek`（1=周一…7=周日）、`startSection`/`endSection`（全局节次号）、
 `startWeek`/`endWeek`、`weekType`（0 全周 / 1 单周 / 2 双周）、`selectedWeeks`（非空时优先）、
 `isCustomTime` + `customStartTime`/`customEndTime`、`location`、`teacher`。
+
+「新建课表」生成的就是上面这份结构：`times` 按上午 08:00 / 下午 14:00 / 晚上 19:30
+起、每节 40 分钟 + 10 分钟课间推出来，`holidays` 为空数组。
 
 ## 提取协议（action=export）
 
@@ -130,9 +156,9 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
 
 导出回包里的 `payload` 同样支持「对象」和「二次编码的字符串」两种形态。
 
-> 手环端 rpk **2.0.7 及以上**的回传体验完整：手环会在回传期间盖一层
-> 「正在回传课表」浮层（蓝圈白箭头 + 进度条）；**2.0.8** 修掉浮层卡在 88% 的问题
-> （`connect.send` 的 success 回调在实机上不一定回来，加了 600ms 兜底收尾）。
+> 手环端 rpk **2.0.6 / versionCode 206** 起回传体验完整：回传期间手环会盖一层
+> 「正在回传课表」浮层（蓝圈白箭头 + 进度条），并用 600ms 兜底收尾
+> （`connect.send` 的 success 回调在实机上不一定回来，不能只等回调）。
 
 ## 构建
 
@@ -144,7 +170,7 @@ python scripts/build_dist.py --release --package
 产物在 `dist/`：`nexio_band_sync.wasm`、`manifest.json`、`icon.png`，以及可直接
 安装的 `Nexio课程表推送器.abp`。
 
-测试（课表解析，宿主 target）：
+测试（课表解析 / 手建课表，宿主 target）：
 
 ```bash
 cargo test --target x86_64-pc-windows-gnu
@@ -164,15 +190,29 @@ cargo test --target x86_64-pc-windows-gnu
 Cargo.toml            # 依赖 astrobox-ng-wit 0.4（tracing-appender 锁 0.2.3，0.2.5 在 wasip2 上编译不过）
 manifest.json         # 插件清单（api_level 4，entry = nexio_band_sync.wasm）
 .cargo/config.toml    # 默认 target = wasm32-wasip2
-scripts/build_dist.py # 模板自带的构建打包脚本
+scripts/build_dist.py # 构建打包脚本（cargo metadata 强制按 UTF-8 解码，中文 description 不会炸）
 src/lib.rs            # 入口：lifecycle + event_v3（on_event / on_ui_event_v3 / on_ui_render）
-src/ui.rs             # 插件页面 UI（ui_v3 Builder API）与按钮流程
+src/ui.rs             # 首页 UI（ui Builder API）、页面分发与按钮流程
+src/ui_editor.rs      # 「新建课表」页与单课编辑页：全输入框、事件载荷解析、宽容写入
+src/creator.rs        # 手建课表的草稿模型 → v4 整表 JSON（节次时间表、日期、校验 + 单元测试）
 src/push.rs           # 设备发现、接收注册、推送、响应 request、发起导出与接收 export 回包
 src/schedule.rs       # v4 整表 JSON 的校验 + 归一化（含 snapshot 保留 sentAt、单元测试）
-src/state.rs          # 全局状态（已导入课表、导出快照、UI 文案）
+src/state.rs          # 全局状态（已导入课表、导出快照、手建课表草稿、当前页面、UI 文案）
 sample-schedule.json  # 示例课表，可直接导入测试
 template/             # 上游模板克隆（仅参考，构建不需要）
 ```
+
+## 界面结构
+
+| 页面 | 作用 |
+| --- | --- |
+| 首页 | 目标设备选择 / 刷新、课表文件（JSON·ICS）导入与摘要、手动创建课表入口、从手环获取、推送、保存 JSON |
+| 新建课表 | 基本信息（名称、开学年月日、周数、每天节数，全是输入框）+ 课程列表（点行编辑、右侧删除）|
+| 编辑课程 | 名称 / 地点 / 教师 + 星期 / 节次 / 周次 / 周类型 + 自定义时间，全是输入框 |
+
+页面切换只改 `state.page` 再 `ui::render` 重绘，不依赖宿主的原生 Tab / Select 控件。
+视觉上沿用即时设计稿的参考：深色底 + 大圆角卡片 + 白色大字号课程名 / 次要信息小字，
+尺寸与字号按插件面板（而非 384×510 设计稿）缩放；卡片列表在首页、课表页上统一。
 
 ## 备注（排错记录）
 
@@ -189,3 +229,15 @@ template/             # 上游模板克隆（仅参考，构建不需要）
 - 排错工具：`wasm-tools component wit xxx.wasm` 可直接看组件导入/导出的 world 与
   wasi 版本，和已知能装的 .abp 对比即知差异。
 - 手环端协议细节见 MI Band Pro 工程 `src/common/sync.js` 头部注释。
+- **1.0.3 手建课表踩的坑**：
+  - 全部字段都用宿主原生 `INPUT`，并用 **`default-value`（非受控）** 渲染：
+    宿主把 `value` 当受控值处理，插件一旦在打字时重绘，React 会把值刷回旧值、
+    光标也会跳走——表现就是「框里点了也打不进字」。现在输入事件只写状态、**不重绘**。
+  - 输入框的父容器不能挂点击事件：那会把点击抢走并触发重绘（同样导致打不进字）。
+    文本字段因此不再用 `show_dialog(INPUT, …)` 弹窗，全部内联输入框。
+  - 设备列表的 15 秒定时刷新只在首页重绘，避免用户正在别的页面打字时被重建输入框。
+  - 长页面必须放进 `ScrollArea`：新建课表页字段多，若沿用首页那种「一屏 `Div`＋
+    `height_full`」，底部按钮会被裁掉、点不到。
+- **构建脚本的编码坑**：`build_dist.py` 早期 `subprocess.run(text=True)` 在中文 Windows
+  上按 GBK 解码 `cargo metadata` 的 UTF-8 输出 → `UnicodeDecodeError`。现在显式
+  `encoding="utf-8"`，Cargo.toml 的中文 description 也能正常写。

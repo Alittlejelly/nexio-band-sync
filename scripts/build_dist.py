@@ -22,6 +22,9 @@ def load_cargo_metadata(root_dir):
         cwd=root_dir,
         capture_output=True,
         text=True,
+        # cargo 输出是 UTF-8；Windows 默认按 GBK 解码会在中文 description 上炸掉
+        encoding="utf-8",
+        errors="replace",
     )
     if result.returncode != 0:
         sys.stderr.write(result.stderr or result.stdout)

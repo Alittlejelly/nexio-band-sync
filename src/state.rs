@@ -1,4 +1,13 @@
+use crate::creator::ScheduleDraft;
 use std::sync::{Mutex, OnceLock};
+
+/// 插件页面：首页（导入/推送）↔ 课表草稿（基本信息 + 课程列表）↔ 单门课程编辑
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Draft,
+    Course,
+}
 
 /// 导入课表的摘要信息（用于 UI 展示）
 #[derive(Debug)]
@@ -78,6 +87,14 @@ pub struct AppState {
     pub registered_devices: Vec<String>,
     /// 是否已启动设备列表定时刷新（避免重复挂定时器）
     pub device_timer_started: bool,
+    /// 当前页面
+    pub page: Page,
+    /// 手动创建课表的草稿（与导入的课表相互独立）
+    pub draft: ScheduleDraft,
+    /// 正在编辑的课程下标（Page::Course 时有效）
+    pub editing_course: Option<usize>,
+    /// 草稿页 / 课程页的状态提示（生成失败、时间格式不对等）
+    pub draft_status: String,
 }
 
 static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
@@ -102,6 +119,10 @@ pub fn state() -> &'static Mutex<AppState> {
             selected_addr: None,
             registered_devices: Vec::new(),
             device_timer_started: false,
+            page: Page::Home,
+            draft: ScheduleDraft::default(),
+            editing_course: None,
+            draft_status: String::new(),
         })
     })
 }

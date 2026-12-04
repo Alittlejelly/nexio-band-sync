@@ -3,12 +3,14 @@ use astrobox_ng_wit::exports::astrobox::psys_plugin_v4::{
     lifecycle,
 };
 
+mod creator;
 mod ics;
 mod logger;
 mod push;
 mod schedule;
 mod state;
 mod ui;
+mod ui_editor;
 
 struct Plugin;
 
