@@ -1,7 +1,7 @@
 {
     "name": "Nexio课程表推送器",
     "icon": "icon.png",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "description": "导入课表至Nexio手环端，支持JSON/ics文件；也可在插件内用输入框新建课表，或从手环提取已同步的课表并保存为JSON",
     "author": "一個小果冻",
     "website": "https://haozai000.github.io/NexioSchedule/",

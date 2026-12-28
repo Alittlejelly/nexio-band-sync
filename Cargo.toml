@@ -1,6 +1,6 @@
 [package]
 name = "nexio-band-sync"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 description = "Nexio 课程表 AstroBox 插件：导入或新建课表 JSON，并推送到手环端快应用"
 

@@ -43,6 +43,64 @@ pub async fn register_recv_on_connected_devices() {
     }
 }
 
+/// 一次推送实际走的方式：整包一条，或分成了多少片
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    Whole,
+    Chunked(usize),
+}
+
+/// 把整表 JSON 发给一台设备：小课表整包一条；超过 16 KB 自动按协议 v4.1 分片。
+///
+/// 分片时等上一片 `send_qaic_message` 成功后再发下一片（手机端同样串行；手环端
+/// `acceptChunk` 的 6 秒超时从建链起算，不能无故拖延）。任一片失败立即停止并报出
+/// 是第几片——半包链会在手环端 6 秒后作废，下一次推送用新 id 重新开始。
+async fn send_schedule(addr: &str, json: &str) -> Result<Sent, String> {
+    match crate::chunk::encode_outgoing(json, &crate::chunk::new_chunk_id()) {
+        crate::chunk::Outgoing::Whole(msg) => {
+            psys_host_v4::interconnect::send_qaic_message(addr.to_string(), BAND_PKG.to_string(), msg)
+                .await
+                .map(|()| Sent::Whole)
+                .map_err(|e| e.to_string())
+        }
+        crate::chunk::Outgoing::Chunks(messages) => {
+            let count = messages.len();
+            tracing::info!("课表较大（{} 字节），分 {count} 片推送到 {addr}", json.len());
+            for (idx, msg) in messages.into_iter().enumerate() {
+                if let Err(e) = psys_host_v4::interconnect::send_qaic_message(
+                    addr.to_string(),
+                    BAND_PKG.to_string(),
+                    msg,
+                )
+                .await
+                {
+                    let at = idx + 1;
+                    tracing::warn!("分片推送失败：{addr} 第 {at}/{count} 片：{e}");
+                    return Err(format!("第 {at}/{count} 片发送失败：{e}"));
+                }
+            }
+            tracing::info!("分片推送完成：{addr} 共 {count} 片");
+            Ok(Sent::Chunked(count))
+        }
+    }
+}
+
+/// 单设备成功文案（整包保持原文案；分片时告诉用户大课表是分几片发出去的）
+fn single_success(name: &str, sent: Sent) -> String {
+    match sent {
+        Sent::Whole => format!("已推送到「{name}」✓"),
+        Sent::Chunked(n) => format!("已推送到「{name}」✓（大课表分 {n} 片发送）"),
+    }
+}
+
+/// 批量推送里单台设备的成功文案
+fn batch_success(name: &str, sent: Sent) -> String {
+    match sent {
+        Sent::Whole => format!("「{name}」成功"),
+        Sent::Chunked(n) => format!("「{name}」成功（分 {n} 片）"),
+    }
+}
+
 /// 把整表 JSON 推给所有已连接设备，返回给用户看的结果文案
 pub async fn push_to_all(json: &str) -> String {
     let devices = connected_devices().await;
@@ -52,10 +110,10 @@ pub async fn push_to_all(json: &str) -> String {
     let mut ok = 0usize;
     let mut lines: Vec<String> = Vec::new();
     for d in &devices {
-        match psys_host_v4::interconnect::send_qaic_message(d.addr.clone(), BAND_PKG.to_string(), json.to_string()).await {
-            Ok(()) => {
+        match send_schedule(&d.addr, json).await {
+            Ok(sent) => {
                 ok += 1;
-                lines.push(format!("「{}」成功", d.name));
+                lines.push(batch_success(&d.name, sent));
             }
             Err(e) => lines.push(format!("「{}」失败：{}", d.name, e)),
         }
@@ -65,14 +123,8 @@ pub async fn push_to_all(json: &str) -> String {
 
 /// 推送到指定设备（用户在下拉框选择的推送目标）
 pub async fn push_to_device(addr: &str, name: &str, json: &str) -> String {
-    match psys_host_v4::interconnect::send_qaic_message(
-        addr.to_string(),
-        BAND_PKG.to_string(),
-        json.to_string(),
-    )
-    .await
-    {
-        Ok(()) => format!("已推送到「{name}」✓"),
+    match send_schedule(addr, json).await {
+        Ok(sent) => single_success(name, sent),
         Err(e) => format!("推送到「{name}」失败：{e}"),
     }
 }
@@ -465,5 +517,17 @@ mod tests {
         let v = parsed(&raw);
         assert!(v.get("protocol").is_none());
         assert!(v.get("payloadHex").is_some());
+    }
+
+    /// 小课表成功文案不变；分片时明确告诉用户是大课表分片发的
+    #[test]
+    fn success_texts_cover_whole_and_chunked_push() {
+        assert_eq!(single_success("手环A", Sent::Whole), "已推送到「手环A」✓");
+        assert_eq!(
+            single_success("手环A", Sent::Chunked(9)),
+            "已推送到「手环A」✓（大课表分 9 片发送）"
+        );
+        assert_eq!(batch_success("手环A", Sent::Whole), "「手环A」成功");
+        assert_eq!(batch_success("手环A", Sent::Chunked(9)), "「手环A」成功（分 9 片）");
     }
 }

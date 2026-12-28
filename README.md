@@ -24,12 +24,13 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
                               │ creator.rs 生成 v4 整表 JSON → schedule::import_str 归一化
                               │
 用户 ──「推送到手环」──────> device::get_connected_device_list
-                              │ interconnect::send_qaic_message(addr, "com.haooz.chedule", json)
+                              │ chunk.rs：≤16 KiB 一条整包；更大自动切成 ≤3 KiB 的分片
+                              │ interconnect::send_qaic_message(addr, "com.haooz.chedule", …) 逐片发送
                               ▼
-                        手环端快应用 sync.js 收到 v4 整表 → 渲染 + 写缓存
+        手环端快应用 sync.js 把分片按 id 重组为 v4 整表 → 渲染 + 写缓存
 
 手环端打开应用 ── action=request ──> register_interconnect_recv 注册的
-                                      on_event(InterconnectMessage) → 自动回推整表
+                                      on_event(InterconnectMessage) → 自动回推整表（同样走分片）
 
 用户 ──「从手环获取课表」──> send_qaic_message(addr, pkg, {action:"export"})
                               │ 手环 sync.js 把本地缓存（storage）的整表回传
@@ -45,9 +46,14 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
 提取方向要求手环端 rpk **2.0.6（versionCode 206）及以上**：这一版同时包含
 `action=export` 回传、「正在回传课表」浮层与进度兜底。
 
+推送方向：整表 JSON 的 UTF-8 字节数 **不超过 16 KiB** 时仍是一条整包消息（旧版手环端照常可用）；
+**超过 16 KiB** 时插件自动改走协议 v4.1 的 `action=chunk` 分片，由手环端 `sync.js` 的
+`acceptChunk` 重组。分片接收是手机端一直在用的既有能力（不是 rpk 2.0.9 才新增）；
+本仓库参考的 rpk **2.0.9 及以上**在分片进度显示和断链清理上最完整，建议搭配使用。
+
 ## 使用
 
-1. 手环上已安装「Nexio课程表」rpk（**≥ 2.0.6 / 206**），AstroBox 已连接手环
+1. 手环上已安装「Nexio课程表」rpk（**≥ 2.0.6 / 206**；大课表分片推荐 **≥ 2.0.9**），AstroBox 已连接手环
 2. 把本插件 `dist/Nexio课程表推送器.abp` 通过 AstroBox 安装
 3. 打开插件页面 → 在「课表文件」卡选择格式（课表 JSON / 课表 ICS）→ 点「选择文件」选文件（可用本仓库 `sample-schedule.json` 试）
 4. 检查摘要（课程数 / 学期开始 / 周数 / 假期），点「推送到手环」
@@ -160,6 +166,41 @@ Rust 编写，支持导入 v4 整表 JSON 与 WakeUp 等应用导出的课表 IC
 > 「正在回传课表」浮层（蓝圈白箭头 + 进度条），并用 600ms 兜底收尾
 > （`connect.send` 的 success 回调在实机上不一定回来，不能只等回调）。
 
+## 分片推送协议（action=chunk，大课表）
+
+与手机端 NexioSchedule 的发送方式一致（对应 rpk `src/common/sync.js` 的 `acceptChunk`）：
+
+- **整包优先**：`json.len() ≤ 16 * 1024`（UTF-8 字节）时只发一条原始整表 JSON，行为与旧版完全相同。
+- **超过 16 KiB 自动分片**：按 UTF-8 字符边界切成每片 ≤ 3 KiB（`3072` 字节，绝不切碎多字节字符或 emoji），
+  每片再包一层 JSON 信封逐条调用 `send_qaic_message`：
+
+```jsonc
+{
+  "protocol": "nexio.schedule",
+  "action": "chunk",                 // 不是 replace，也没有 version 字段
+  "chunk": {
+    "id": "abmbz3k4x2a",            // 每次推送新生成：ab + 毫秒时间戳(36进制) + 进程内序号(36进制)
+    "i": 0,                          // 本片序号，从 0 开始
+    "n": 9,                          // 本次总片数
+    "total": 27431                   // 原始整表文本的 JS 字符串长度（UTF-16 码元数），不是字节数！
+  },
+  "text": "{\"protocol\":\"nexio.schedule\",…" // 本片原文
+}
+```
+
+手环端约定与插件的对应实现：
+
+1. **`total` 必须是 UTF-16 码元数**（Rust `text.encode_utf16().count()`），与手环 JS 的 `text.length` 对齐；
+   写成 UTF-8 字节数或 Unicode 字符数（遇到中文/emoji 都会不一致）会被判「分片不完整 x/y 字符」。
+2. **串行发送**：插件等上一片 `send_qaic_message` 返回成功后才发下一片；任一片失败立即停止，
+   推送结果里会标出「第 at/n 片发送失败」。剩余半包由手环端清理，下次推送换新 `id` 重新开始。
+3. **手环端 6 秒窗口**：`acceptChunk` 从该 `id` 首次建链起计时（`createdAt`），超过 6000ms 的旧链
+   在收下一片或页面 `onShow` 时被清掉并报「分片超时」；重试时不要复用旧 `id`。
+4. **重组校验**：手环端按 `i` 落位（允许乱序/重复覆盖），收齐后按 0…n-1 拼接并校验 `text.length === total`，
+   通过后才交给 `applyPhonePayload` 渲染写缓存。
+5. **响应手环拉取与批量推送**：`push_to_all`、`push_to_device` 都复用同一套 `send_schedule`，
+   所以手环打开应用触发 `action=request` 的自动回推也支持大课表。
+
 ## 构建
 
 ```bash
@@ -170,7 +211,7 @@ python scripts/build_dist.py --release --package
 产物在 `dist/`：`nexio_band_sync.wasm`、`manifest.json`、`icon.png`，以及可直接
 安装的 `Nexio课程表推送器.abp`。
 
-测试（课表解析 / 手建课表，宿主 target）：
+测试（课表解析 / 手建课表 / 分片编码与模拟手环重组，宿主 target，共 70 项）：
 
 ```bash
 cargo test --target x86_64-pc-windows-gnu
@@ -195,6 +236,7 @@ src/lib.rs            # 入口：lifecycle + event_v3（on_event / on_ui_event_v
 src/ui.rs             # 首页 UI（ui Builder API）、页面分发与按钮流程
 src/ui_editor.rs      # 「新建课表」页与单课编辑页：全输入框、事件载荷解析、宽容写入
 src/creator.rs        # 手建课表的草稿模型 → v4 整表 JSON（节次时间表、日期、校验 + 单元测试）
+src/chunk.rs          # 大课表分片推送：>16 KiB 自动切 ≤3 KiB 片、action=chunk 信封、UTF-16 total、id 生成
 src/push.rs           # 设备发现、接收注册、推送、响应 request、发起导出与接收 export 回包
 src/schedule.rs       # v4 整表 JSON 的校验 + 归一化（含 snapshot 保留 sentAt、单元测试）
 src/state.rs          # 全局状态（已导入课表、导出快照、手建课表草稿、当前页面、UI 文案）
@@ -241,3 +283,13 @@ template/             # 上游模板克隆（仅参考，构建不需要）
 - **构建脚本的编码坑**：`build_dist.py` 早期 `subprocess.run(text=True)` 在中文 Windows
   上按 GBK 解码 `cargo metadata` 的 UTF-8 输出 → `UnicodeDecodeError`。现在显式
   `encoding="utf-8"`，Cargo.toml 的中文 description 也能正常写。
+- **1.0.4 大课表分片推送（action=chunk）**：
+  - 超过 16 KiB 的课表以前整包一条塞给 `send_qaic_message`，手环端只收到半截 JSON 或完全收不到；
+    现在自动按协议 v4.1 切片、逐片等待发送成功，结果文案会提示「大课表分 N 片发送」。小课表（≤16 KiB）仍整包一条，
+    不改变旧行为。
+  - 最容易踩的坑是 `total`：必须填 JS 字符串长度即 **UTF-16 码元数**，不是 `json.len()`（UTF-8 字节）。
+    中文差 3 倍、emoji 差 4 倍，手环端会直接报「分片不完整」；`chunk.rs` 的 `utf16_len` 负责换算，
+    测试用中文 + emoji + 代理对覆盖了切片不拆分多字节/代理对以及长度一致。
+  - 手环端会把每个片子的 `text` 当纯文本拼回整表 JSON 再解析，所以 `text` 里是转义后的原文片段（含引号/emoji），
+    单片的信封 JSON 本身也保持紧凑（测试覆盖最坏转义情况仍远低于传输上限）。
+  - 手环端 6 秒计时从建链起算而非「距上一片」，分片必须紧接着串行发完；失败时插件不重试旧链，下一次推送用新 id。

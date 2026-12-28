@@ -3,6 +3,7 @@ use astrobox_ng_wit::exports::astrobox::psys_plugin_v4::{
     lifecycle,
 };
 
+mod chunk;
 mod creator;
 mod ics;
 mod logger;
